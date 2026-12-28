@@ -21,6 +21,7 @@ Item {
   readonly property int maxLockRetries: 10
   property int _connectAttempts: 0
   property int _disconnectAttempts: 0
+  property int _listAttempts: 0
 
   readonly property string configuredProfile: Model.clean(settings ? settings.profile : "")
   readonly property string profile: configuredProfile !== "" ? configuredProfile
@@ -30,6 +31,10 @@ Item {
     return isFinite(n) ? Math.max(1, Math.min(60, n)) : 3
   }
   readonly property string logPath: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/marcd-forticlient-connect.log"
+  // True only in the copy that started the operation. The other copies just mirror `fortivpn status`,
+  // so they must keep following it or they stay on "connecting"/"disconnecting" forever.
+  readonly property bool ownsConnect: connectWatch.running
+  readonly property bool ownsDisconnect: disconnectProcess.running || disconnectRetry.running
   readonly property bool connected: vpnState === "connected"
   readonly property bool busy: vpnState === "connecting" || vpnState === "disconnecting"
   readonly property bool canConnect: installed && profile !== "" && !busy && !connected
@@ -40,7 +45,7 @@ Item {
   }
 
   function refreshStatus() {
-    if (installed && vpnState !== "disconnecting" && !statusProcess.running) statusProcess.running = true
+    if (installed && !ownsDisconnect && !statusProcess.running) statusProcess.running = true
   }
 
   function connectVpn() {
@@ -85,7 +90,7 @@ Item {
   function _handleStatus(text) {
     var next = Model.parseStatus(text)
     // No Status line means the call itself failed (usually the single-instance lock), not that the VPN dropped.
-    if (next.status === "" || vpnState === "disconnecting") return
+    if (next.status === "" || ownsDisconnect) return
     var s = Model.normalizeState(next.status)
     info = next
     if (s === "connected") {
@@ -95,12 +100,25 @@ Item {
       connectWatch.stop()
       return
     }
-    if (vpnState === "connecting" || (vpnState === "failed" && s === "disconnected")) return
+    // Keep "failed" until a retry or a real connection; a late poll may still say "connecting".
+    if (ownsConnect || vpnState === "failed") return
     vpnState = s
   }
 
+  function _handleList(text) {
+    var found = Model.parseProfiles(text)
+    if (found.length > 0) {
+      profiles = found
+      return
+    }
+    // An empty list usually means another copy held the single-instance lock.
+    _listAttempts += 1
+    if (_listAttempts < maxLockRetries) listRetry.restart()
+    else profiles = []
+  }
+
   function _handleLog(text) {
-    if (vpnState !== "connecting") return
+    if (!ownsConnect) return
     var result = Model.parseConnectLog(text)
     var lockBusy = Model.isLockBusy(text)
     if (result.succeeded) {
@@ -152,6 +170,12 @@ Item {
   }
 
   Timer {
+    id: listRetry
+    interval: 200 + Math.floor(Math.random() * 800)
+    onTriggered: if (!listProcess.running) listProcess.running = true
+  }
+
+  Timer {
     id: disconnectRetry
     interval: 500
     onTriggered: root._runDisconnect()
@@ -187,6 +211,7 @@ Item {
       root.installed = exitCode === 0
       if (!root.installed) return
       if (!pollTimer.running) pollStagger.restart()
+      root._listAttempts = 0
       if (!listProcess.running) listProcess.running = true
     }
   }
@@ -200,7 +225,7 @@ Item {
   Process {
     id: listProcess
     command: ["fortivpn", "list"]
-    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.profiles = Model.parseProfiles(text) }
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root._handleList(text) }
   }
 
   Process {
